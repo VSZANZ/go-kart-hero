@@ -1,0 +1,9 @@
+{
+  "appId": "com.vszanz.gokarthero",
+  "appName": "Go Kart Hero",
+  "webDir": "www",
+  "backgroundColor": "#9D0F17",
+  "plugins": {
+    "SplashScreen": { "launchAutoHide": true, "launchShowDuration": 300, "backgroundColor": "#9D0F17" }
+  }
+}

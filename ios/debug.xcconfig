@@ -1,0 +1,4 @@
+CAPACITOR_DEBUG = true
+// Google's public test app id. ads.xcconfig is written by "npm run build" and replaces it.
+ADMOB_APP_ID = ca-app-pub-3940256099942544~1458002511
+#include? "ads.xcconfig"
