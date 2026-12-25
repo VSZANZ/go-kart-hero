@@ -1,0 +1,110 @@
+# Run by hand: Actions > Release > Run workflow. Signing keys come from GitHub secrets, never from the repository.
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      store:
+        description: Which store
+        type: choice
+        options: [android, ios, both]
+        default: android
+      live_ads:
+        description: Use the real AdMob ids (leave off for test ads)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  BUILD_NUMBER: ${{ github.run_number }}
+  ADS_LIVE: ${{ inputs.live_ads }}
+jobs:
+  android:
+    if: inputs.store != 'ios'
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 30
+    env:
+      ADS_PLATFORM: android
+      ADMOB_ANDROID_APP: ${{ vars.ADMOB_ANDROID_APP }}
+      ADMOB_ANDROID_REWARDED: ${{ vars.ADMOB_ANDROID_REWARDED }}
+      ADMOB_ANDROID_INTERSTITIAL: ${{ vars.ADMOB_ANDROID_INTERSTITIAL }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: npm ci
+      - run: npm test
+      - run: npm run sync
+      - name: Build the signed bundle for Google Play
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/upload.p12
+        run: |
+          [ -n "$KEYSTORE_BASE64" ] || { echo "::error::The secret ANDROID_KEYSTORE_BASE64 is missing"; exit 1; }
+          echo "$KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_FILE"
+          trap 'rm -f "$ANDROID_KEYSTORE_FILE"' EXIT
+          # The key may have any name, so use the first private key in the file.
+          ANDROID_KEY_ALIAS=$(keytool -list -keystore "$ANDROID_KEYSTORE_FILE" -storepass:env ANDROID_KEYSTORE_PASSWORD 2>/dev/null | grep PrivateKeyEntry | head -1 | cut -d, -f1)
+          [ -n "$ANDROID_KEY_ALIAS" ] || { echo "::error::The upload key could not be opened. Check the file and its password."; exit 1; }
+          export ANDROID_KEY_ALIAS
+          cd android && sh ./gradlew --no-daemon bundleRelease
+          jarsigner -verify app/build/outputs/bundle/release/app-release.aab | grep -q 'jar verified'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: go-kart-hero-google-play-${{ github.run_number }}
+          path: android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 7
+  ios:
+    if: inputs.store != 'android'
+    runs-on: macos-26
+    environment: release
+    timeout-minutes: 60
+    env:
+      ADS_PLATFORM: ios
+      ADMOB_IOS_APP: ${{ vars.ADMOB_IOS_APP }}
+      ADMOB_IOS_REWARDED: ${{ vars.ADMOB_IOS_REWARDED }}
+      ADMOB_IOS_INTERSTITIAL: ${{ vars.ADMOB_IOS_INTERSTITIAL }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - run: npm ci
+      - run: npm test
+      - run: npm run sync
+      - name: Build the iPhone app
+        working-directory: ios/App
+        run: |
+          xcodebuild -project App.xcodeproj -scheme App -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            MARKETING_VERSION="$(node -p "require('../../package.json').version")" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" CODE_SIGNING_ALLOWED=NO archive
+      - name: Sign it and send it to App Store Connect
+        env:
+          KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for name in KEY_BASE64 KEY_ID ISSUER_ID TEAM_ID; do
+            [ -n "${!name}" ] || { echo "::error::An Apple secret is missing ($name)"; exit 1; }
+          done
+          KEY="$RUNNER_TEMP/AuthKey.p8"
+          trap 'rm -f "$KEY"' EXIT
+          echo "$KEY_BASE64" | base64 -D > "$KEY"
+          cat > "$RUNNER_TEMP/export.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/export.plist" -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates -authenticationKeyPath "$KEY" \
+            -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID"
