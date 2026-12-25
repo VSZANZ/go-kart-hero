@@ -1,0 +1,59 @@
+name: Build and test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22, cache: npm }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21, cache: gradle }
+      - run: npm ci
+      - run: npm test
+      - run: npm run sync
+      - name: Build the test app
+        working-directory: android
+        run: sh ./gradlew --no-daemon assembleDebug lintVitalRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: go-kart-hero-android-test
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run sync
+      - name: Build for the iPhone simulator
+        working-directory: ios/App
+        run: |
+          xcodebuild -version
+          xcodebuild -project App.xcodeproj -scheme App -configuration Release \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO build
+      - name: Start it once on a simulator and take a picture
+        run: |
+          DEVICE=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          xcrun simctl boot "$DEVICE" && xcrun simctl bootstatus "$DEVICE" -b
+          xcrun simctl install "$DEVICE" ios/App/build/Build/Products/Release-iphonesimulator/App.app
+          xcrun simctl launch "$DEVICE" com.vszanz.gokarthero
+          sleep 25
+          xcrun simctl io "$DEVICE" screenshot iphone.png
+          xcrun simctl spawn "$DEVICE" launchctl list | grep -q com.vszanz.gokarthero || { echo "The app closed after starting"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: iphone-picture, path: iphone.png, if-no-files-found: ignore, retention-days: 14 }
