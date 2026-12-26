@@ -95,16 +95,77 @@ jobs:
           KEY="$RUNNER_TEMP/AuthKey.p8"
           trap 'rm -f "$KEY"' EXIT
           echo "$KEY_BASE64" | base64 -D > "$KEY"
-          cat > "$RUNNER_TEMP/export.plist" <<PLIST
+          ARCHIVE="$RUNNER_TEMP/App.xcarchive"
+          APP="$ARCHIVE/Products/Applications/App.app"
+
+          # $1 is "export" (make a local copy) or "upload" (send it to Apple).
+          run_export() {
+            cat > "$RUNNER_TEMP/$1.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <plist version="1.0"><dict>
             <key>method</key><string>app-store-connect</string>
-            <key>destination</key><string>upload</string>
+            <key>destination</key><string>$1</string>
             <key>signingStyle</key><string>automatic</string>
             <key>teamID</key><string>$TEAM_ID</string>
           </dict></plist>
           PLIST
-          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" \
-            -exportOptionsPlist "$RUNNER_TEMP/export.plist" -exportPath "$RUNNER_TEMP/export" \
-            -allowProvisioningUpdates -authenticationKeyPath "$KEY" \
-            -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID"
+            rm -rf "$RUNNER_TEMP/$1"
+            xcodebuild -exportArchive -archivePath "$ARCHIVE" \
+              -exportOptionsPlist "$RUNNER_TEMP/$1.plist" -exportPath "$RUNNER_TEMP/$1" \
+              -allowProvisioningUpdates -authenticationKeyPath "$KEY" \
+              -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID"
+          }
+
+          # Lists every part of the local copy that does not carry the team's signature.
+          find_unsigned() {
+            rm -rf "$RUNNER_TEMP/unpacked"
+            unzip -q "$RUNNER_TEMP"/export/*.ipa -d "$RUNNER_TEMP/unpacked"
+            UNSIGNED=""
+            for part in "$RUNNER_TEMP"/unpacked/Payload/App.app "$RUNNER_TEMP"/unpacked/Payload/App.app/Frameworks/*; do
+              [ -e "$part" ] || continue
+              info=$(codesign -dvv "$part" 2>&1 || true)
+              echo "--- $(basename "$part")"
+              echo "$info" | grep -E 'Authority|TeamIdentifier|Signature|not signed' || true
+              echo "$info" | grep -qF "TeamIdentifier=$TEAM_ID" || UNSIGNED="$UNSIGNED $(basename "$part")"
+            done
+          }
+
+          # The archive is built unsigned. Give each framework a placeholder signature,
+          # so that the export step replaces it with the real one.
+          for framework in "$APP"/Frameworks/*.framework; do
+            [ -d "$framework" ] || continue
+            codesign --force --sign - --timestamp=none "$framework"
+          done
+
+          run_export export
+          find_unsigned
+
+          # Google's ad code is built into the app itself, and its framework folder is only a shell.
+          # If a shell is still unsigned, take it out and keep its privacy file.
+          if [ -n "$UNSIGNED" ]; then
+            echo "Still unsigned:$UNSIGNED"
+            for name in GoogleMobileAds UserMessagingPlatform; do
+              case " $UNSIGNED " in *" $name.framework "*) ;; *) continue ;; esac
+              if otool -L "$APP/App" | grep -q "/$name.framework/"; then continue; fi
+              bundle="$APP/${name}Privacy.bundle"
+              mkdir -p "$bundle"
+              cp "$APP/Frameworks/$name.framework/PrivacyInfo.xcprivacy" "$bundle/"
+              cat > "$bundle/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>com.vszanz.gokarthero.${name}Privacy</string>
+            <key>CFBundleName</key><string>${name}Privacy</string>
+            <key>CFBundlePackageType</key><string>BNDL</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundleVersion</key><string>1</string>
+          </dict></plist>
+          PLIST
+              rm -rf "$APP/Frameworks/$name.framework"
+            done
+            run_export export
+            find_unsigned
+          fi
+          [ -z "$UNSIGNED" ] || { echo "::error::Not sent to Apple. These parts are not signed:$UNSIGNED"; exit 1; }
+
+          echo "Every part is signed. Sending it to App Store Connect."
+          run_export upload
